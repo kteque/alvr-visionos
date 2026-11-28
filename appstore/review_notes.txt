@@ -10,6 +10,11 @@ PERMISSIONS (all used only to send data to the user's own PC)
 - Local Network (and Bonjour _alvr._tcp): find and connect to the streamer on the LAN.
 - Hand tracking, accessory tracking (spatial controllers), camera (Persona face tracking), Bluetooth (Steam Controllers) and world sensing (obstacle warning, play-area placement): inputs for the game. They are optional features; the app works if they are refused.
 
+MICROPHONE AND BACKGROUND AUDIO
+- The microphone is used only for voice chat in PC games ("Used for in game voice chat"): the headset's voice is sent to the user's own PC, where the streamer plays it into a virtual audio cable so a game can use it as its microphone. It is off by default: the user must turn on "Headset microphone for games" in the PC streamer. It was already in the previously approved version; 1.5 adds no new microphone feature.
+- Demo video 3 (below) shows it: the option ON, a recording app on the PC receiving the voice from the Vision Pro; then the option OFF and nothing is recorded.
+- Background audio (UIBackgroundModes: audio): the declaration is used for one thing: while a stream the user started is running, if the app leaves the foreground (for example the headset is taken off), the app keeps the connection to the user's PC alive so the game's audio keeps playing, for up to 30 minutes; after that, or if no stream is running, the app exits. The audio session is playAndRecord (voice chat mode, mixWithOthers), and the microphone is used only if the user turned the option on in the PC streamer.
+
 NETWORK
 Default ports of the ALVR protocol on the LAN: 9943 (TCP control and UDP discovery) and 9944 (UDP stream). Discovery uses Bonjour on _alvr._tcp; the streamer address can also be entered by hand.
 
