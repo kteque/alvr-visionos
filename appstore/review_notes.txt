@@ -28,3 +28,6 @@ Contact for questions during review: see the contact details of this submission.
 
 UPDATE 1.4.1
 Minor update: performance and stability improvements. Same architecture, permissions and behaviour as the approved version; no new data collection; still fully compatible with the latest ALVR.
+
+UPDATE 1.5.5
+No change to the app: it is built from the same source as the approved version 1.5 (a new build number only). The version number now follows the Windows streamer's, and the App Store page has a new screenshot and a promotional text. Same architecture, permissions and behaviour; no new data collection.
