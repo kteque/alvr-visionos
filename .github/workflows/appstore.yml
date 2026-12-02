@@ -18,7 +18,11 @@ on:
         type: boolean
         default: false
       status_only:
-        description: "Only print the state of the visionOS versions and review submissions"
+        description: "Only print the state of the visionOS versions and review submissions, and the listing as it is (links, promotional text, screenshots)"
+        type: boolean
+        default: false
+      promo_only:
+        description: "Only set the promotional text (appstore/promotional_text.txt) on the version that is on sale: no review needed, nothing else changes"
         type: boolean
         default: false
       submit:
@@ -46,6 +50,7 @@ jobs:
       BUILD: ${{ inputs.build }}
       CANCEL_SUBMISSION: ${{ inputs.cancel_submission && '1' || '0' }}
       STATUS_ONLY: ${{ inputs.status_only && '1' || '0' }}
+      PROMO_ONLY: ${{ inputs.promo_only && '1' || '0' }}
       SUBMIT: ${{ inputs.submit && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4

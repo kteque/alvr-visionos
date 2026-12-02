@@ -88,9 +88,33 @@ if E.get("CANCEL_SUBMISSION") == "1":
     for v in call("GET", f"/v1/apps/{aid}/appStoreVersions?filter[platform]=VISION_OS&limit=10")["data"]:
         print("STATUS", v["attributes"]["versionString"], v["attributes"]["appStoreState"])
     sys.exit(0)
+if E.get("PROMO_ONLY") == "1":
+    # The promotional text is the one listing field Apple lets change on a version that is on sale, without a review. Nothing else is touched.
+    promo = read("promotional_text.txt")
+    if not promo or len(promo) > 170:
+        print(f"::error::appstore/promotional_text.txt is empty or longer than 170 characters ({len(promo)})"); sys.exit(1)
+    live = [v for v in vers if v["attributes"]["appStoreState"] == "READY_FOR_SALE"]
+    if not live:
+        print("::error::no version on sale"); sys.exit(1)
+    live.sort(key=lambda v: [int(x) if x.isdigit() else 0 for x in v["attributes"]["versionString"].split(".")])
+    v = live[-1]
+    for loc in call("GET", f"/v1/appStoreVersions/{v['id']}/appStoreVersionLocalizations")["data"]:
+        call("PATCH", f"/v1/appStoreVersionLocalizations/{loc['id']}", {"data": {"type": "appStoreVersionLocalizations", "id": loc["id"], "attributes": {"promotionalText": promo}}})
+        print("PROMO set on", v["attributes"]["versionString"], loc["attributes"]["locale"], f"({len(promo)} characters)")
+    sys.exit(0)
 if E.get("STATUS_ONLY") == "1":
     for v in vers:
         print("STATUS", v["attributes"]["versionString"], v["attributes"]["appStoreState"])
+        # the listing as it is: the texts' lengths, the two links, the promotional text and the screenshots
+        for loc in call("GET", f"/v1/appStoreVersions/{v['id']}/appStoreVersionLocalizations")["data"]:
+            la = loc["attributes"]
+            print(f"  LISTING {la['locale']}: description {len(la.get('description') or '')} chars, marketing URL {la.get('marketingUrl')}, support URL {la.get('supportUrl')}")
+            print(f"  PROMO {la['locale']}: {la.get('promotionalText') or '(empty)'}")
+            sets = call("GET", f"/v1/appStoreVersionLocalizations/{loc['id']}/appScreenshotSets?include=appScreenshots&limit=20", soft="screenshot sets") or {"data": []}
+            names = {i["id"]: i["attributes"].get("fileName") for i in sets.get("included", []) if i["type"] == "appScreenshots"}
+            for st in sets["data"]:
+                ids = [d["id"] for d in (st.get("relationships", {}).get("appScreenshots", {}).get("data") or [])]
+                print(f"  SCREENSHOTS {la['locale']} {st['attributes'].get('screenshotDisplayType')}: {', '.join(str(names.get(i)) for i in ids) or '(none)'}")
     for b in call("GET", f"/v1/builds?filter[app]={aid}&sort=-uploadedDate&limit=6&include=preReleaseVersion")["data"]:
         a = b["attributes"]
         print("BUILD", a["version"], a["processingState"], "expired" if a["expired"] else "", a.get("uploadedDate"))
@@ -130,7 +154,8 @@ call("PATCH", f"/v1/apps/{aid}", {"data": {"type": "apps", "id": aid, "attribute
 step("texts")
 for loc in call("GET", f"/v1/appStoreVersions/{vid}/appStoreVersionLocalizations")["data"]:
     call("PATCH", f"/v1/appStoreVersionLocalizations/{loc['id']}", {"data": {"type": "appStoreVersionLocalizations", "id": loc["id"], "attributes": {
-        "description": read("description.txt"), "keywords": read("keywords.txt"), "whatsNew": read("whats_new.txt"), "supportUrl": SUPPORT_URL, "marketingUrl": MARKETING_URL}}}, soft="version texts")
+        "description": read("description.txt"), "keywords": read("keywords.txt"), "whatsNew": read("whats_new.txt"), "supportUrl": SUPPORT_URL, "marketingUrl": MARKETING_URL,
+        **({"promotionalText": read("promotional_text.txt")} if read("promotional_text.txt") else {})}}}, soft="version texts")
     print("localization", loc["attributes"]["locale"], "filled")
 
 # ---- app info: category, subtitle, privacy URL, age rating
