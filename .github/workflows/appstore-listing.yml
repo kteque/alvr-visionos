@@ -1,0 +1,193 @@
+name: App Store listing
+
+# Reads and updates the App Store listing of the version that is being prepared (screenshots, promotional text, marketing URL), with the same
+# App Store Connect API key as the TestFlight workflow. It never submits for review and never touches a version that is on sale.
+# Screenshots: appstore/screenshots/<locale>/*.png (Apple Vision Pro: 3840 x 2160, no transparency), in file-name order. See appstore/README.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "Change the listing (unticked: only print what is there, change nothing)"
+        type: boolean
+        default: false
+      version:
+        description: "Version to edit, e.g. 1.5 (empty: the one being prepared)"
+        default: ""
+      locale:
+        description: "Locale of the listing and of the screenshots folder"
+        default: "en-US"
+      replace:
+        description: "Remove the screenshots already in the listing (unticked: the new ones are added in front of them)"
+        type: boolean
+        default: false
+      promotional_text:
+        description: "Promotional text, at most 170 characters (empty: left as it is)"
+        default: ""
+      marketing_url:
+        description: "Marketing URL (empty: left as it is)"
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: appstore-listing
+  cancel-in-progress: false
+
+jobs:
+  listing:
+    name: App Store listing
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+      BUNDLE_ID: ${{ vars.BUNDLE_ID }}
+      APPLY: ${{ inputs.apply }}
+      VERSION: ${{ inputs.version }}
+      LOCALE: ${{ inputs.locale }}
+      REPLACE: ${{ inputs.replace }}
+      PROMO: ${{ inputs.promotional_text }}
+      MARKETING_URL: ${{ inputs.marketing_url }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: appstore
+
+      - name: Listing
+        run: |
+          mkdir -p "$RUNNER_TEMP/asc"
+          printf '%s\n' "$ASC_KEY_P8" > "$RUNNER_TEMP/asc/key.p8"
+          export ASC_KEY_PATH="$RUNNER_TEMP/asc/key.p8"
+          python3 -m pip install --quiet --disable-pip-version-check --break-system-packages pyjwt cryptography
+          python3 - <<'PY'
+          import glob, hashlib, json, os, struct, sys, time, urllib.error, urllib.parse, urllib.request, jwt
+          E = os.environ
+          key = open(E["ASC_KEY_PATH"]).read()
+          apply, replace = E["APPLY"] == "true", E["REPLACE"] == "true"
+          def call(method, path, body=None, ok_errors=()):
+              tok = jwt.encode({"iss": E["ASC_ISSUER_ID"], "iat": int(time.time()), "exp": int(time.time()) + 600, "aud": "appstoreconnect-v1"}, key, algorithm="ES256", headers={"kid": E["ASC_KEY_ID"]})
+              url = path if path.startswith("http") else "https://api.appstoreconnect.apple.com" + path
+              req = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None, method=method, headers={"Authorization": "Bearer " + tok, "Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(req) as r:
+                      raw = r.read()
+                      return json.loads(raw) if raw else {}
+              except urllib.error.HTTPError as e:
+                  detail = e.read().decode()[:1500]
+                  if e.code in ok_errors:
+                      print(f"::warning::{method} {path} -> {e.code}: {detail}")
+                      return None
+                  print(f"::error::{method} {path} -> {e.code}: {detail}")
+                  sys.exit(1)
+          def png_size(path):
+              with open(path, "rb") as f:
+                  h = f.read(26)
+              if h[:8] != b"\x89PNG\r\n\x1a\n":
+                  return None
+              w, hgt, _depth, colour = struct.unpack(">IIBB", h[16:26])
+              return w, hgt, colour
+          q = urllib.parse.quote
+          app = call("GET", f"/v1/apps?filter[bundleId]={q(E['BUNDLE_ID'])}")["data"]
+          if not app:
+              print("::error::no app record with this bundle id"); sys.exit(1)
+          app_id = app[0]["id"]
+          print(f"app: {app[0]['attributes'].get('name')} ({app[0]['attributes'].get('bundleId')})")
+          versions = call("GET", f"/v1/apps/{app_id}/appStoreVersions?limit=20")["data"]
+          EDITABLE = ("PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED", "REJECTED", "METADATA_REJECTED", "INVALID_BINARY")
+          state = lambda v: v["attributes"].get("appVersionState") or v["attributes"].get("appStoreState")
+          print("versions:")
+          for v in versions:
+              a = v["attributes"]
+              print(f"  {a.get('versionString'):8s} {a.get('platform'):10s} {state(v)}")
+          cand = [v for v in versions if state(v) in EDITABLE and (not E["VERSION"] or v["attributes"].get("versionString") == E["VERSION"])]
+          if not cand:
+              print("::error::no version that can be edited" + (f" with the number {E['VERSION']}" if E["VERSION"] else "") + ": create the next version in App Store Connect first (a version on sale or in review cannot be changed)")
+              sys.exit(1 if apply else 0)
+          ver = cand[0]
+          print(f"editing: {ver['attributes'].get('versionString')} ({state(ver)})")
+          locs = call("GET", f"/v1/appStoreVersions/{ver['id']}/appStoreVersionLocalizations?limit=50")["data"]
+          print("locales:", ", ".join(l["attributes"]["locale"] for l in locs))
+          loc = next((l for l in locs if l["attributes"]["locale"] == E["LOCALE"]), None)
+          if loc is None:
+              print(f"::error::the version has no {E['LOCALE']} listing"); sys.exit(1)
+          la = loc["attributes"]
+          for k in ("promotionalText", "marketingUrl", "supportUrl", "keywords", "whatsNew", "description"):
+              val = la.get(k)
+              print(f"--- {k} ({len(val) if val else 0} characters)\n{val if val else '(empty)'}")
+          sets = call("GET", f"/v1/appStoreVersionLocalizations/{loc['id']}/appScreenshotSets?include=appScreenshots&limit=50")
+          shots = {i["id"]: i for i in sets.get("included", []) if i["type"] == "appScreenshots"}
+          print("screenshot sets:")
+          for s in sets["data"]:
+              ids = [d["id"] for d in (s.get("relationships", {}).get("appScreenshots", {}).get("data") or [])]
+              print(f"  {s['attributes'].get('screenshotDisplayType')}: {len(ids)} screenshot(s)")
+              for i in ids:
+                  a = shots.get(i, {}).get("attributes", {})
+                  print(f"     {a.get('fileName')}  {a.get('imageAsset', {}).get('width') if a.get('imageAsset') else '?'} x {a.get('imageAsset', {}).get('height') if a.get('imageAsset') else '?'}  {(a.get('assetDeliveryState') or {}).get('state')}")
+          files = sorted(glob.glob(f"appstore/screenshots/{E['LOCALE']}/*.png"))
+          print("screenshots in the repository:")
+          bad = False
+          for f in files:
+              sz = png_size(f)
+              ok = sz is not None and sz[:2] == (3840, 2160) and sz[2] in (0, 2, 3)   # grey, RGB or palette: no alpha channel
+              bad |= not ok
+              print(f"  {f}: {sz[0]} x {sz[1]}, colour type {sz[2]}" + ("" if ok else "   <- must be a 3840 x 2160 PNG without transparency") if sz else f"  {f}: not a PNG")
+          if not apply:
+              print("apply is unticked: nothing was changed")
+              sys.exit(0)
+          if bad:
+              print("::error::a screenshot has the wrong size or an alpha channel"); sys.exit(1)
+          # texts
+          attrs = {}
+          if E["PROMO"]:
+              if len(E["PROMO"]) > 170:
+                  print("::error::the promotional text is longer than 170 characters"); sys.exit(1)
+              attrs["promotionalText"] = E["PROMO"]
+          if E["MARKETING_URL"]:
+              attrs["marketingUrl"] = E["MARKETING_URL"]
+          if attrs:
+              call("PATCH", f"/v1/appStoreVersionLocalizations/{loc['id']}", {"data": {"type": "appStoreVersionLocalizations", "id": loc["id"], "attributes": attrs}})
+              print("set:", ", ".join(attrs))
+          # screenshots: into the Vision Pro set that is there (created if the listing has none)
+          if files:
+              vset = next((s for s in sets["data"] if "VISION" in str(s["attributes"].get("screenshotDisplayType"))), None)
+              if vset is None:
+                  vset = call("POST", "/v1/appScreenshotSets", {"data": {"type": "appScreenshotSets", "attributes": {"screenshotDisplayType": "APP_APPLE_VISION_PRO"},
+                      "relationships": {"appStoreVersionLocalization": {"data": {"type": "appStoreVersionLocalizations", "id": loc["id"]}}}}})["data"]
+                  print("created the Apple Vision Pro screenshot set")
+              old = [d["id"] for d in (vset.get("relationships", {}).get("appScreenshots", {}).get("data") or [])]
+              new = []
+              for f in files:
+                  data = open(f, "rb").read()
+                  shot = call("POST", "/v1/appScreenshots", {"data": {"type": "appScreenshots", "attributes": {"fileName": os.path.basename(f), "fileSize": len(data)},
+                      "relationships": {"appScreenshotSet": {"data": {"type": "appScreenshotSets", "id": vset["id"]}}}}})["data"]
+                  for op in shot["attributes"]["uploadOperations"]:
+                      req = urllib.request.Request(op["url"], data=data[op["offset"]:op["offset"] + op["length"]], method=op["method"], headers={h["name"]: h["value"] for h in op.get("requestHeaders", [])})
+                      urllib.request.urlopen(req).read()
+                  call("PATCH", f"/v1/appScreenshots/{shot['id']}", {"data": {"type": "appScreenshots", "id": shot["id"], "attributes": {"uploaded": True, "sourceFileChecksum": hashlib.md5(data).hexdigest()}}})
+                  for _ in range(40):   # Apple processes the picture
+                      st = (call("GET", f"/v1/appScreenshots/{shot['id']}")["data"]["attributes"].get("assetDeliveryState") or {})
+                      if st.get("state") in ("COMPLETE", "FAILED"):
+                          break
+                      time.sleep(3)
+                  print(f"uploaded {os.path.basename(f)}: {st.get('state')} {st.get('errors') or ''}")
+                  if st.get("state") != "COMPLETE":
+                      print("::error::Apple did not accept the screenshot"); sys.exit(1)
+                  new.append(shot["id"])
+              if replace:
+                  for i in old:
+                      call("DELETE", f"/v1/appScreenshots/{i}")
+                  print(f"removed the {len(old)} screenshot(s) that were there")
+                  old = []
+              order = new + old
+              call("PATCH", f"/v1/appScreenshotSets/{vset['id']}/relationships/appScreenshots", {"data": [{"type": "appScreenshots", "id": i} for i in order]})
+              print(f"the set now has {len(order)} screenshot(s), the new one(s) first")
+          with open(E["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(f"### App Store listing, version {ver['attributes'].get('versionString')}\n\nUpdated in App Store Connect; nothing was submitted for review.\n")
+          PY
+
+      - name: Remove the API key
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/asc"
