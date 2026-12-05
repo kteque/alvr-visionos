@@ -1,3 +1,3 @@
-- New App Store page: screenshot and description of what the app is for.
-- The version number now follows the AirFrameXR streamer for Windows.
+- Version number now matches the AirFrameXR 2.0 streamer for Windows.
+- New App Store screenshot of the streamer.
 - No change to the app itself.

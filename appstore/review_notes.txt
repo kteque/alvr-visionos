@@ -31,3 +31,6 @@ Minor update: performance and stability improvements. Same architecture, permiss
 
 UPDATE 1.5.5
 No change to the app: it is built from the same source as the approved version 1.5 (a new build number only). The version number now follows the Windows streamer's, and the App Store page has a new screenshot and a promotional text. Same architecture, permissions and behaviour; no new data collection.
+
+UPDATE 2.0.0
+No change to the app: it is built from the same source as the approved version 1.5.5 (a new build number and version number only, to match the 2.0 Windows streamer). The App Store page has one more screenshot (the Windows streamer window). Same architecture, permissions and behaviour; no new data collection.
