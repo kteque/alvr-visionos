@@ -104,6 +104,50 @@ final class OutgoingWorker {
     }
 }
 
+/// Plays a looping buffer of digital silence while the app holds a stream with the headset off ("Stream audio when headset
+/// removed"). visionOS keeps an app with UIBackgroundModes=audio running only while its audio session is producing output; the
+/// game's own audio stops when the game is quiet (pause menu, loading), and the app could then be suspended with the link up.
+/// Silence keeps the session producing output. Main thread only. Mixes with the game audio (mixWithOthers is set on the session).
+final class SilentAudioKeepAlive {
+    static let shared = SilentAudioKeepAlive()
+    private let engine = AVAudioEngine()
+    private let player = AVAudioPlayerNode()
+    private var attached = false
+    private(set) var running = false
+
+    func start() {
+        if running && engine.isRunning { return }
+        let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
+        if !attached {
+            engine.attach(player)
+            engine.connect(player, to: engine.mainMixerNode, format: format)
+            attached = true
+        }
+        // one second of zeros, looped without a gap
+        let frames = AVAudioFrameCount(format.sampleRate)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return }
+        buffer.frameLength = frames  // a fresh buffer is zero-filled
+        do {
+            try engine.start()
+            player.scheduleBuffer(buffer, at: nil, options: .loops, completionHandler: nil)
+            player.play()
+            running = true
+            EventHandler.shared.streamLog("silent audio keep-alive started")
+        } catch {
+            running = false
+            EventHandler.shared.streamLog("silent audio keep-alive failed to start: \(error)")
+        }
+    }
+
+    func stop() {
+        guard running else { return }
+        player.stop()
+        engine.stop()
+        running = false
+        EventHandler.shared.streamLog("silent audio keep-alive stopped")
+    }
+}
+
 class EventHandler: ObservableObject {
     static let shared = EventHandler()
 
@@ -409,6 +453,7 @@ class EventHandler: ObservableObject {
     // Various hacks to be performed when the headset is donned and VR is entering.
     func handleHeadsetEntered() {
         fixAudioForDirectStereo()
+        updateSilentKeepAlive()
         InputDebugSession.shared.resume()
         SteamControllerManager.shared.start(.streaming)
         Task {
@@ -416,6 +461,11 @@ class EventHandler: ObservableObject {
         }
     }
     
+    /// The silent keep-alive runs while the switch is on (also when the switch is turned on in the Entry window). Main thread.
+    func updateSilentKeepAlive() {
+        if holdStreamWhenHeadsetOff { SilentAudioKeepAlive.shared.start() } else { SilentAudioKeepAlive.shared.stop() }
+    }
+
     // To be called when rendering is starting
     func handleRenderStarted() {
         // Prevent event thread rebooting if we can
@@ -449,6 +499,7 @@ class EventHandler: ObservableObject {
             return
         }
         audioIsOff = true
+        SilentAudioKeepAlive.shared.stop()
         let audioSession = AVAudioSession.sharedInstance()
         do {
             try audioSession.setActive(false)

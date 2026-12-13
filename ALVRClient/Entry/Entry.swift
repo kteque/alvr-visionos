@@ -134,6 +134,7 @@ struct Entry: View {
                 .toggleStyle(.switch)
                 .onChange(of: gStore.settings.streamAudioWhenHeadsetOff) {
                     EventHandler.shared.holdStreamWhenHeadsetOff = gStore.settings.streamAudioWhenHeadsetOff
+                    EventHandler.shared.updateSilentKeepAlive()
                     saveAction()
                 }
                 Toggle(isOn: $gStore.settings.autoRecenterOnStart) {

@@ -38,6 +38,9 @@ Built in CI and sent to TestFlight; **not tried on a headset**, and nothing of i
   keyframe, and the immersive space is opened again if it has not rendered 2 s after). The app is kept alive in the background for up to
   30 min (`backgroundHoldMax`, a bound, not a setting) with `UIBackgroundModes: audio`, the audio session left on and fake tracking sent so
   the streamer does not see the headset vanish; after that, or with the switch off, the app leaves as it did before 1.3.11.
+  **Silent keep-alive** (untested on device, not compiled: written on Linux): while the switch is on, a looping buffer of digital silence plays
+  through the audio session (`SilentAudioKeepAlive`, EventHandler.swift), so the app still produces output when the game is quiet and
+  visionOS has no reason to suspend it. Started when the headset is entered and when the switch is turned on, stopped with the switch or on exit.
   Not tried on a headset for the full time: what is still unknown is how long visionOS lets the app run in the background and whether the
   headset plays the audio while not worn. The `[stream] ...background...` lines in the streamer log show what happened.
 - **Entry window**: Auto-connect card, version line, connection dot (above).
