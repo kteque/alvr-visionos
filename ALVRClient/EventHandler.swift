@@ -992,7 +992,6 @@ class EventHandler: ObservableObject {
         
         self.framesSinceLastDecode = 0
         
-        let startedDecodeTime = CACurrentMediaTime()
         
         if currentCodec == ALVR_CODEC_AV1.rawValue && !av1InstantiatedForReal {
             print("Creating AV1 codec for real now.")
@@ -1034,22 +1033,10 @@ class EventHandler: ObservableObject {
                 consecutiveDecodeErrors = 0
                 objc_sync_exit(frameQueueLock)
                 //print("Frame decoded")
-                
-                if (CACurrentMediaTime() - startedDecodeTime > Double(50*MSEC_PER_SEC)) {
-                    objc_sync_enter(frameQueueLock)
+                // (A "decode overrun" rule stood here until 2026-12-16: a keyframe request when one decode took over 50 ms. Its test
+                // compared seconds with 50 * MSEC_PER_SEC, 50,000 s, so it never ran in any release; removed rather than switched on:
+                // a slow decode that succeeded needs no keyframe, and nothing measured says the rule would help.)
 
-                    print("Handle decode overrun!", CACurrentMediaTime() - startedDecodeTime, framesSinceLastDecode, framesSinceLastIDR, ns_diff_from_last_req_ts)
-
-                    // We have to request an IDR to resume the video feed
-                    resetEncoding()
-                    
-                    framesSinceLastIDR = 0
-                    framesSinceLastDecode = 0
-                    objc_sync_exit(frameQueueLock)
-
-                    return
-                }
-                
                 timeLastFrameDecoded = CACurrentMediaTime()
 
                 // Outside frameQueueLock: the call takes client_core's statistics mutex, and the render thread's frame pick
