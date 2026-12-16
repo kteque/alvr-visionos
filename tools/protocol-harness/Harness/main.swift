@@ -38,6 +38,9 @@ enum Phase {
     case restart(gapSeconds: Double)
     /// visionOS reports the app in the background for a while
     case background(seconds: Double)
+    /// Inject an ordered event while the app can still execute. Neither case simulates visionOS suspension.
+    case backgroundWithStop
+    case backgroundWithVideo
     /// the longest time the client holds a stream with the app in the background (EventHandler.backgroundHoldMax)
     case setHoldMax(seconds: Double)
     /// the "Stream audio when headset removed" switch
@@ -87,6 +90,10 @@ struct Scenario {
 let game90 = Phase.game(seconds: 6, fps: 90)
 
 let scenarios: [Scenario] = [
+    Scenario(name: "bg_link_stop", about: "a control timeout while backgrounded must leave the app able to reconnect",
+             phases: [game90, .backgroundWithStop, game90]),
+    Scenario(name: "bg_video_34s", about: "a paused layer with incoming frames must not trigger the decoder watchdog",
+             phases: [game90, .backgroundWithVideo, game90], expectHold: true),
     Scenario(name: "cold_idle_to_game", about: "headset waits, stream starts on the idle frame, a game starts",
              phases: [.idle(seconds: 6), .game(seconds: 8, fps: 90)]),
     Scenario(name: "enter_after_stream", about: "the stream runs before the immersive space opens",
@@ -278,6 +285,28 @@ final class Host: @unchecked Sendable {
             FakeCore.shared.stopStreaming("host_restart")
             sleep(gap)
             FakeCore.shared.startStreaming()
+        case .backgroundWithStop:
+            HarnessLog.shared.event("phase", ["kind": "background_with_stop"])
+            UIApplication.shared.applicationState = .background
+            sleep(2.2)
+            FakeCore.shared.stopStreaming("control_timeout")
+            sleep(1.0)
+            UIApplication.shared.applicationState = .active
+            sleep(0.5)
+        case .backgroundWithVideo:
+            HarnessLog.shared.event("phase", ["kind": "background_with_video"])
+            UIApplication.shared.applicationState = .background
+            // A paused layer can keep renderStarted true. Feed frames even while decoding is suppressed.
+            cadence(seconds: 1.5, gap: { 1.0 / 30 }, poseAgeMs: 30)
+            HarnessStats.shared.lock.lock()
+            let before = HarnessStats.shared.decodedFrames
+            HarnessStats.shared.lock.unlock()
+            cadence(seconds: 32.5, gap: { 1.0 / 30 }, poseAgeMs: 30)
+            HarnessStats.shared.lock.lock()
+            let after = HarnessStats.shared.decodedFrames
+            HarnessStats.shared.lock.unlock()
+            HarnessStats.shared.count("decoded_in_background", by: after - before)
+            UIApplication.shared.applicationState = .active
         case .background(let s):
             HarnessLog.shared.event("phase", ["kind": "background", "s": "\(s)"])
             UIApplication.shared.applicationState = .background
