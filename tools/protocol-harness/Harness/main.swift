@@ -41,6 +41,13 @@ enum Phase {
     /// Inject an ordered event while the app can still execute. Neither case simulates visionOS suspension.
     case backgroundWithStop
     case backgroundWithVideo
+    /// The headset is off for `seconds`, the link ends `stopAfter` s into it (the PC ends the connection about 2 s after the headset
+    /// stops answering), and the streamer is found again `offline` s after the headset is back (0: the next phase starts the stream).
+    /// `layer`: what visionOS did to the immersive layer during the hold. 0 = only paused, the render loop goes on. 1 = invalidated with
+    /// the app already in the background (MetalClientSystem.swift:80-87: the render loop ends and asks for the re-entry). 2 = invalidated
+    /// before the background state was reported (MetalClientSystem.swift:88-100, the ordinary branch: alvr_pause, which ends the stream
+    /// itself, and renderStarted stays true); `stopAfter` is then when the layer ends.
+    case backgroundLinkLoss(seconds: Double, stopAfter: Double, layer: Int, offline: Double)
     /// the longest time the client holds a stream with the app in the background (EventHandler.backgroundHoldMax)
     case setHoldMax(seconds: Double)
     /// the "Stream audio when headset removed" switch
@@ -85,6 +92,9 @@ struct Scenario {
     var expectLeave: Bool? = nil
     /// the render thread must never wait longer than this between two display ticks (0 = not checked)
     var maxTickGapMs = 0.0
+    /// how many times the client must have asked the UI to open the immersive space again (onResumeStream); nil = not checked.
+    /// With a count of 1 the request must also come after the stream is back, not before.
+    var expectResumeRequests: Int? = nil
 }
 
 let game90 = Phase.game(seconds: 6, fps: 90)
@@ -94,6 +104,14 @@ let scenarios: [Scenario] = [
              phases: [game90, .backgroundWithStop, game90]),
     Scenario(name: "bg_video_34s", about: "a paused layer with incoming frames must not trigger the decoder watchdog",
              phases: [game90, .backgroundWithVideo, game90], expectHold: true),
+    Scenario(name: "bg_stop_early", about: "the link ends 0.4 s after the app went to the background, before the 1 s the hold waits: no exit, the stream resumes",
+             phases: [game90, .backgroundLinkLoss(seconds: 4, stopAfter: 0.4, layer: 0, offline: 0), game90]),
+    Scenario(name: "bg_return_offline", about: "headset back after a hold that outlived the link, the streamer is found 3 s later: no exit, the stream resumes in the paused layer",
+             phases: [game90, .backgroundLinkLoss(seconds: 6, stopAfter: 2.2, layer: 0, offline: 3), game90], expectResumeRequests: 0),
+    Scenario(name: "bg_return_reenter", about: "the same with the layer ended during the hold: the space is opened again once, when the stream is back and not before",
+             phases: [game90, .backgroundLinkLoss(seconds: 6, stopAfter: 2.2, layer: 1, offline: 3), .game(seconds: 8, fps: 90)], expectResumeRequests: 1),
+    Scenario(name: "bg_return_paused", about: "the layer ended during the hold through the render loop's ordinary branch (alvr_pause): the core listens again when the headset is back, the space is opened again once the stream is up",
+             phases: [game90, .backgroundLinkLoss(seconds: 6, stopAfter: 2.2, layer: 2, offline: 3), .game(seconds: 12, fps: 90)], expectResumeRequests: 1),
     Scenario(name: "cold_idle_to_game", about: "headset waits, stream starts on the idle frame, a game starts",
              phases: [.idle(seconds: 6), .game(seconds: 8, fps: 90)]),
     Scenario(name: "enter_after_stream", about: "the stream runs before the immersive space opens",
@@ -293,6 +311,41 @@ final class Host: @unchecked Sendable {
             sleep(1.0)
             UIApplication.shared.applicationState = .active
             sleep(0.5)
+        case .backgroundLinkLoss(let s, let stopAfter, let layer, let offline):
+            HarnessLog.shared.event("phase", ["kind": "background_link_loss", "s": "\(s)", "stop_after": "\(stopAfter)", "layer": "\(layer)", "offline": "\(offline)"])
+            UIApplication.shared.applicationState = .background
+            sleep(stopAfter)
+            if layer == 2 {
+                // MetalClientSystem.swift:88-100: the ordinary invalidation. alvr_pause ends the stream; renderStarted is left as it is
+                EventHandler.shared.handleHeadsetRemovedOrReentry()
+                DisplaySim.shared.stop()
+                alvr_pause()
+                HarnessLog.shared.event("layer_invalidated_ordinary")
+                FakeCore.shared.stopStreaming("core_paused")
+                sleep(max(0, s - stopAfter))
+            } else {
+                FakeCore.shared.stopStreaming("control_timeout")
+                if layer == 1 {
+                    // MetalClientSystem.swift:80-87: the layer is invalidated with the app in the background, the render loop ends
+                    sleep(0.3)
+                    EventHandler.shared.handleHeadsetRemovedOrReentry()
+                    EventHandler.shared.resumeAfterHold = true
+                    EventHandler.shared.renderStarted = false
+                    DisplaySim.shared.stop()
+                    HarnessLog.shared.event("layer_invalidated_in_background")
+                    sleep(max(0, s - stopAfter - 0.3))
+                } else {
+                    sleep(max(0, s - stopAfter))
+                }
+            }
+            UIApplication.shared.applicationState = .active
+            HarnessLog.shared.event("app_active_again")
+            if offline > 0 {
+                sleep(offline)
+                HarnessStats.shared.count("resume_before_stream", by: HarnessStats.shared.get("ui_resume_requested"))
+                if !FakeCore.shared.resumed { HarnessStats.shared.count("core_still_paused") }   // a paused core finds no streamer
+                FakeCore.shared.startStreaming()
+            }
         case .backgroundWithVideo:
             HarnessLog.shared.event("phase", ["kind": "background_with_video"])
             UIApplication.shared.applicationState = .background
@@ -477,6 +530,14 @@ func evaluate(_ sc: Scenario, lastPhaseStart: Double, end: Double) -> Verdict {
         if HarnessStats.shared.get("decoded_in_background") > 3 { fails.append("the client kept decoding pictures with the headset off") }
         if st.clientCounters["request_idr_5s", default: 0] > 1 { fails.append("the 5 s no-picture rule kept asking for keyframes during the hold") }
     }
+    if let want = sc.expectResumeRequests {
+        let got = Int(HarnessStats.shared.get("ui_resume_requested"))
+        m["ui_resume_requested"] = Double(got)
+        if got != want { fails.append("the client asked \(got) time(s) for the immersive space to be opened again (want \(want))") }
+        if HarnessStats.shared.get("resume_before_stream") > 0 { fails.append("the client opened the immersive space again before the stream was back") }
+        if want > 0 && HarnessStats.shared.get("ui_entered_immersive") < 1 { fails.append("the client did not come back into the immersive space after the hold") }
+        if HarnessStats.shared.get("core_still_paused") > 0 { fails.append("the core was still paused when the streamer came back: it would not have been found") }
+    }
     if sc.expectExit {
         fails.append("the client did not exit although the app stayed in the background")
     }
@@ -546,6 +607,17 @@ EventHandler.shared.onLeaveStream = {
                 DisplaySim.shared.start()
                 return
             }
+        }
+    }.start()
+}
+// ALVRClientApp.swift:141-148: the headset is back after a hold that ended the immersive space: the space is opened again
+EventHandler.shared.onResumeStream = {
+    HarnessLog.shared.event("ui_resume_requested")   // event() counts it
+    Thread {
+        usleep(300_000 + 800_000)  // the 300 ms of the callback, then openImmersiveSpace
+        if !DisplaySim.shared.running {
+            HarnessLog.shared.event("ui_entered_immersive")
+            DisplaySim.shared.start()
         }
     }.start()
 }

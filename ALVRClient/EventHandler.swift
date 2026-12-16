@@ -168,14 +168,70 @@ class EventHandler: ObservableObject {
     var streamLostSince: Double? = nil
     /// the render loop must end without alvr_pause() or exit(0): this is the app leaving on its own, the core keeps listening
     var leaveRequested = false
-    /// The headset is off (visionOS put the app in the background) while a stream is up: the connection, the game audio and the
-    /// tracking keep-alive go on, no picture is decoded or drawn. Main thread sets it, any thread reads it.
-    var heldInBackground = false
+    /// The hold state below is written by the main queue (exitIfBackgrounded) and the render thread (the layer's end), and read by the
+    /// events thread (the decoder watchdog, the keyframe nudge, StreamingStarted) and client_core's video thread (handleNals): one lock
+    /// for all of it. They were plain variables before, and the watchdog could see "not held" before the clocks were refreshed.
+    private let holdLock = NSLock()
+    private var holdHeld = false
+    private var holdResumeAfter = false
+    /// since when a decoded picture can be expected again (the return from a hold): the decoder watchdog counts from here at the earliest
+    private var holdDecodeEligibleSince = 0.0
+    /// back from a hold with no stream (the link ended while the headset was off): the re-entry runs when the stream starts
+    private var holdReturnPending = false
+    /// The headset is off (visionOS put the app in the background) and the app stays for the wearer's return: with a stream up the
+    /// connection, the game audio and the tracking keep-alive go on, no picture is decoded or drawn; when the link ends during the hold
+    /// the app stays as well (client_core keeps listening for the streamer). Main thread sets it (exitIfBackgrounded), any thread reads it.
+    var heldInBackground: Bool {
+        holdLock.lock(); defer { holdLock.unlock() }
+        return holdHeld
+    }
+    /// The hold begins: true if it was not held before.
+    private func beginHold() -> Bool {
+        holdLock.lock(); defer { holdLock.unlock() }
+        if holdHeld { return false }
+        holdHeld = true
+        return true
+    }
+    /// The hold ends (the app is active again): true if it was held. The decoder watchdog's window starts over in the same step, so no
+    /// thread can see "not held" with the old clocks (the 30 s rule fired a millisecond after the return, protocol harness bg_video_34s).
+    private func endHold(_ now: Double) -> Bool {
+        holdLock.lock(); defer { holdLock.unlock() }
+        if !holdHeld { return false }
+        holdHeld = false
+        holdDecodeEligibleSince = now
+        return true
+    }
+    /// Events thread: the hold flag and the start of the watchdog's window, read together.
+    private func decodeWatchState() -> (held: Bool, eligibleSince: Double) {
+        holdLock.lock(); defer { holdLock.unlock() }
+        return (holdHeld, holdDecodeEligibleSince)
+    }
+    private func setReturnPending(_ on: Bool) {
+        holdLock.lock(); holdReturnPending = on; holdLock.unlock()
+    }
+    /// True once per pending return, and only while the app is not held again (a stream that starts during a hold changes nothing:
+    /// the next return finds it up).
+    private func takeReturnPending() -> Bool {
+        holdLock.lock(); defer { holdLock.unlock() }
+        if !holdReturnPending || holdHeld { return false }
+        holdReturnPending = false
+        return true
+    }
     /// The "Stream audio when headset removed" switch (GlobalSettings.streamAudioWhenHeadsetOff, set by the UI): off = the app leaves
     /// when it goes to the background, as before 1.3.11.
     var holdStreamWhenHeadsetOff = true
     /// The layer ended while the app was held: when the headset is back, the app re-enters the immersive space by itself
-    var resumeAfterHold = false
+    /// (set by the render thread, taken by the main queue)
+    var resumeAfterHold: Bool {
+        get { holdLock.lock(); defer { holdLock.unlock() }; return holdResumeAfter }
+        set { holdLock.lock(); holdResumeAfter = newValue; holdLock.unlock() }
+    }
+    private func takeResumeAfterHold() -> Bool {
+        holdLock.lock(); defer { holdLock.unlock() }
+        let was = holdResumeAfter
+        holdResumeAfter = false
+        return was
+    }
     /// The space is opened again on purpose (the layer stayed paused after a hold): the render loop ends without alvr_pause() or exit(0)
     var reenterRequested = false
     var backgroundHoldStart = 0.0
@@ -274,6 +330,9 @@ class EventHandler: ObservableObject {
     var consecutiveDecodeErrors = 0
     var decoderRebuildPending = false
     var backgroundSince: Double = 0
+    /// a stream was up when the app went to the background, or came up since (main thread only, with backgroundSince): what makes the
+    /// app stay for the wearer's return. It outlives the stream: a link that ends with the headset off must not close the app.
+    var backgroundWithStream = false
     var lastIpd: Float = -1
     /// AirFrameXR 1.4 (docs/FOV_CONTRACT_PLAN.md in the AirFrameXR repo): the box the streamer chose for this connection, per eye, in the order of the
     /// declared tangents (left, right, up, down), the PC's numbers (after the canted views are circumscribed). nil = none sent (an older streamer): the
@@ -409,7 +468,7 @@ class EventHandler: ObservableObject {
             eventsWatchThread = Thread {
                 self.eventsWatchdog()
             }
-            eventsThread?.qualityOfService = .background
+            eventsWatchThread?.qualityOfService = .background
             eventsWatchThread?.name = "Events Watchdog Thread"
             eventsWatchThread?.start()
             
@@ -763,57 +822,69 @@ class EventHandler: ObservableObject {
     }
 
     /// Main thread. With a stream up, the app stays alive in the background (headset off) for `backgroundHoldMax`: the audio
-    /// session keeps it running and the connection open, and the picture is not decoded (handleNals drops it). Without a stream
-    /// the app leaves when visionOS puts it in the background, once the state has held for a second: a one-off background
-    /// report during a stream transition must not close the app.
+    /// session keeps it running and the connection open, and the picture is not decoded (handleNals drops it). A link that ends
+    /// during that time does not end the hold (the app quit then before: the PC ends the connection two seconds after the
+    /// headset stops answering, so every longer sleep closed the app): the app stays, client_core keeps listening, and the wearer
+    /// comes back into the game when the stream is up again. Without a stream when it goes to the background the app leaves, once
+    /// the state has held for a second: a one-off background report during a stream transition must not close the app.
     func exitIfBackgrounded() {
         let state = UIApplication.shared.applicationState
+        let now = CACurrentMediaTime()
         if state != .background {
-            if heldInBackground {
-                heldInBackground = false
-                streamLog(String(format: "back from the background after %.1f s: stream resumed, keyframe requested", CACurrentMediaTime() - backgroundHoldStart))
+            if endHold(now) {
+                let streaming = streamingActive
+                if streaming {
+                    streamLog(String(format: "back from the background after %.1f s: stream resumed, keyframe requested", now - backgroundHoldStart))
+                } else {
+                    streamLog(String(format: "back from the background after %.1f s: the stream ended while the headset was off, waiting for the streamer", now - backgroundHoldStart))
+                }
                 handleHeadsetRemovedOrReentry()
                 resetEncoding()
-                timeLastFrameGot = CACurrentMediaTime()
-                timeLastFrameSent = CACurrentMediaTime()
+                timeLastFrameGot = now
+                timeLastFrameSent = now
                 // 1.4 (headset test 2026-11-19: frames arrived after the hold, none decoded for 30 s): visionOS can invalidate the
                 // decoder session while the app is in the background, so the next frame builds a new one from the saved parameter sets
                 objc_sync_enter(frameQueueLock)
                 if decoderConfigBytes != nil && currentCodec != ALVR_CODEC_AV1.rawValue { decoderRebuildPending = true }
                 objc_sync_exit(frameQueueLock)
-                if resumeAfterHold {
-                    resumeAfterHold = false
-                    if let resume = onResumeStream { resume() }
+                if streaming {
+                    setReturnPending(false)
+                    reenterAfterHold()
                 } else {
-                    // the layer was only paused during the hold. Same test: no tracking came after the resume, the render loop never ran
-                    // again. If the space has not rendered a frame 2 s after the headset is back, it is opened again (the stream goes on).
-                    let backAt = CACurrentMediaTime()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [self] in
-                        guard streamingActive, !heldInBackground, framesRendered == 0, let resume = onResumeStream else { return }
-                        streamLog(String(format: "the immersive space did not render again %.1f s after the headset came back: opening it again", CACurrentMediaTime() - backAt))
-                        reenterRequested = true
-                        resume()
-                    }
+                    // nothing to show yet: the re-entry runs when the stream starts (handleAlvrEvents). A stream that started between
+                    // the read above and here is taken now.
+                    setReturnPending(true)
+                    if streamingActive && takeReturnPending() { reenterAfterHold() }
+                    // The core must be listening for the streamer to be found again. It is not when the layer ended through the
+                    // render loop's ordinary branch during the hold (the background state came later than the 1.5 s it waits for:
+                    // alvr_pause). alvr_resume only sets the core's state; not on the main thread: it waits for a pause in progress.
+                    DispatchQueue.global(qos: .userInitiated).async { alvr_resume() }
                 }
             }
             if backgroundSince != 0 {
-                streamLog(String(format: "app was in the background for %.2f s, back now: not exiting", CACurrentMediaTime() - backgroundSince))
+                streamLog(String(format: "app was in the background for %.2f s, back now: not exiting", now - backgroundSince))
             }
             backgroundSince = 0
+            backgroundWithStream = false
             return
         }
         if backgroundSince == 0 {
-            backgroundSince = CACurrentMediaTime()
+            backgroundSince = now
+            backgroundWithStream = streamingActive
             return
         }
-        if CACurrentMediaTime() - backgroundSince < 1.0 {
+        if streamingActive { backgroundWithStream = true }
+        if now - backgroundSince < 1.0 {
             return
         }
-        if streamingActive && alvrInitialized && holdStreamWhenHeadsetOff && CACurrentMediaTime() - backgroundSince < EventHandler.backgroundHoldMax {
-            if !heldInBackground {
-                heldInBackground = true
+        if backgroundWithStream && alvrInitialized && holdStreamWhenHeadsetOff && now - backgroundSince < EventHandler.backgroundHoldMax {
+            if beginHold() {
                 backgroundHoldStart = backgroundSince
-                streamLog("app in the background with a stream up: holding the connection (audio only) for up to \(Int(EventHandler.backgroundHoldMax)) s")
+                if streamingActive {
+                    streamLog("app in the background with a stream up: holding the connection (audio only) for up to \(Int(EventHandler.backgroundHoldMax)) s")
+                } else {
+                    streamLog("app in the background, the stream ended before the hold began: staying for the wearer's return for up to \(Int(EventHandler.backgroundHoldMax)) s")
+                }
             }
             return
         }
@@ -830,6 +901,23 @@ class EventHandler: ObservableObject {
         // restores lizard mode a few seconds later.
         SteamControllerManager.shared.stopAll()
         exit(0)
+    }
+
+    /// Main thread, the headset is back after a hold and a stream is up: back into the game. The layer ended during the hold: the
+    /// space is opened again. The layer was only paused: nothing to do unless the render loop does not run again (headset test
+    /// 2026-11-19: no tracking came after the resume); if the space has not rendered a frame 2 s later, it is opened again.
+    private func reenterAfterHold() {
+        if takeResumeAfterHold() {
+            if let resume = onResumeStream { resume() }
+            return
+        }
+        let backAt = CACurrentMediaTime()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [self] in
+            guard streamingActive, !heldInBackground, framesRendered == 0, let resume = onResumeStream else { return }
+            streamLog(String(format: "the immersive space did not render again %.1f s after the headset came back: opening it again", CACurrentMediaTime() - backAt))
+            reenterRequested = true
+            resume()
+        }
     }
     
     // Poll for NALs and and, when decoded, add them to the frameQueue
@@ -1178,7 +1266,11 @@ class EventHandler: ObservableObject {
             // Silence from the streamer is not a fault: it sends nothing while a game stalls or loads, and a dead link is
             // already caught by client_core's keepalive (2 s). Tearing the connection down is only for a decoder that
             // receives frames and has shown none for 30 s.
-            if renderStarted && timeLastFrameSent != 0 && diffSinceLastDecode >= 30.0 && currentTime - timeLastNalArrived < 1.0 {
+            // Not while the app is held with the headset off (no picture is decoded then, on purpose), and for 30 s after the return
+            // at the earliest: the hold flag and the start of that window are read together (decodeWatchState).
+            let watch = decodeWatchState()
+            if renderStarted && !watch.held && timeLastFrameSent != 0 && diffSinceLastDecode >= 30.0 && currentTime - watch.eligibleSince >= 30.0
+                && currentTime - timeLastNalArrived < 1.0 {
                 EventHandler.shared.updateConnectionState(.disconnected)
                 
                 streamLog(String(format: "Kick ALVR: frames arrive but none decoded for %.0f s, reconnecting", diffSinceLastDecode))
@@ -1246,12 +1338,20 @@ class EventHandler: ObservableObject {
                     currentCodec = -1
                     EventHandler.shared.updateConnectionState(.connected)
                 }
+                // the wearer came back from a hold while the link was down: the stream is here now, back into the game
+                if takeReturnPending() {
+                    streamLog("the streamer is back after a hold that outlived the link: resuming")
+                    DispatchQueue.main.async { self.reenterAfterHold() }
+                }
                 if !renderStarted {
                     WorldTracker.shared.sendFakeTracking(viewFovs: viewFovs, targetTimestamp: CACurrentMediaTime() - 1.0)
                 }
                 Settings.clearSettingsCache()
             case ALVR_EVENT_STREAMING_STOPPED.rawValue:
                 print("streaming stopped")
+                if heldInBackground {
+                    print("the stream ended while the app is held in the background: staying for the wearer's return (the core keeps listening)")
+                }
                 setHeadsetView(nil)
                 if renderStarted && streamLostSince == nil { streamLostSince = CACurrentMediaTime() }
                 if streamingActive {

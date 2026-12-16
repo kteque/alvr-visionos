@@ -13,7 +13,7 @@ final class DisplaySim: @unchecked Sendable {
     var gpuMs = Double(ProcessInfo.processInfo.environment["HARNESS_GPU_MS"] ?? "") ?? 6.0
     var ipd: Float = 0.063
     private var thread: Thread? = nil
-    private var running = false
+    private(set) var running = false
 
     // what the wearer saw, one entry per display tick
     enum Shown { case blank, new, repeated }
