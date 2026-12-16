@@ -109,6 +109,39 @@ public func VTIsHardwareDecodeSupported(_ codec: OSType) -> Bool { false }
 
 // MARK: - AVKit (audio session: inert)
 
+// The audio engine the silent keep-alive plays through (SilentAudioKeepAlive): inert stand-ins, enough for it to start and stop.
+public typealias AVAudioFrameCount = UInt32
+public final class AVAudioFormat {
+    public let sampleRate: Double
+    public init?(standardFormatWithSampleRate sampleRate: Double, channels: UInt32) { self.sampleRate = sampleRate }
+}
+public final class AVAudioPCMBuffer {
+    public var frameLength: AVAudioFrameCount = 0
+    public init?(pcmFormat: AVAudioFormat, frameCapacity: AVAudioFrameCount) {}
+}
+public final class AVAudioTime {}
+public class AVAudioNode { public init() {} }
+public final class AVAudioMixerNode: AVAudioNode {}
+public struct AVAudioPlayerNodeBufferOptions: OptionSet {
+    public let rawValue: UInt
+    public init(rawValue: UInt) { self.rawValue = rawValue }
+    public static let loops = AVAudioPlayerNodeBufferOptions(rawValue: 1)
+}
+public final class AVAudioPlayerNode: AVAudioNode {
+    public func scheduleBuffer(_ buffer: AVAudioPCMBuffer, at when: AVAudioTime?, options: AVAudioPlayerNodeBufferOptions, completionHandler: (() -> Void)?) {}
+    public func play() {}
+    public func stop() {}
+}
+public final class AVAudioEngine {
+    public init() {}
+    public private(set) var isRunning = false
+    public let mainMixerNode = AVAudioMixerNode()
+    public func attach(_ node: AVAudioNode) {}
+    public func connect(_ node1: AVAudioNode, to node2: AVAudioNode, format: AVAudioFormat?) {}
+    public func start() throws { isRunning = true }
+    public func stop() { isRunning = false }
+}
+
 public final class AVAudioSession {
     public static func sharedInstance() -> AVAudioSession { shared }
     nonisolated(unsafe) private static let shared = AVAudioSession()
